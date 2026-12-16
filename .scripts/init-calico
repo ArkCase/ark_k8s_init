@@ -5,17 +5,25 @@ SCRIPT="$(basename "${SCRIPT}")"
 
 set -e -o pipefail
 
-echo_run() {
+echo_run()
+{
 	local ARGS=("${@}")
 	echo "${ARGS[@]@Q}"
 	"${@}"
 }
 
-CALICO_VERSION="v3.26.1"
+CALICO_VERSION="v3.32.2"
+
+LOCAL_IFACE="kubelocal0"
+
+[ -v CALICO_IFACE ] || CALICO_IFACE=""
+
+# If the local interface has been enabled, use that one for Calico
+ip addr show "${LOCAL_IFACE}" &>/dev/null && CALICO_IFACE="${LOCAL_IFACE}"
 
 echo "Trying to discover the CIDR configuration for Calico..."
 for (( i = 0 ; i < 60 ; i++ )) ; do
-	NEW_CIDR="$(fgrep -m 1 -- "--cluster-cidr=" < <(kubectl cluster-info dump) || true)"
+	NEW_CIDR="$(fgrep -m 1 -- "--cluster-cidr=" < <(kubectl --context "local" cluster-info dump) || true)"
 	[ -z "${NEW_CIDR}" ] || break
 	sleep 1
 done
@@ -32,11 +40,20 @@ fi
 if [[ "${NEW_CIDR}" =~ ^[0-9./]+$ ]] ; then
 	# First things first: add the operator
 	echo "Configuring Calico for CIDR [${NEW_CIDR}]..."
-	echo_run kubectl create -f "https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/tigera-operator.yaml"
+	echo_run kubectl --context "local" create -f "https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/v1_crd_projectcalico_org.yaml"
+	echo_run kubectl --context "local" create -f "https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/tigera-operator.yaml"
 	CONFIG="$(sed -e "s;cidr: [0-9./]\+;cidr: ${NEW_CIDR};g" < \
 		<(curl "https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/custom-resources.yaml") )"
+
+	if [ -n "${CALICO_IFACE}" ] ; then
+		CONFIG="$(echo -n "${CONFIG}" | \
+			sed -e "/calicoNetwork:/a \ \ \ \ nodeAddressAutodetectionV4:" | \
+			sed -e "/nodeAddressAutodetectionV4:/a \ \ \ \ \ \ interface: '${CALICO_IFACE}'"
+		)"
+	fi
+
 	echo -e "Configuration: \n${CONFIG}"
-	echo_run kubectl create -f - <<< "${CONFIG}"
+	echo_run kubectl --context "local" create -f - <<< "${CONFIG}"
 else
 	echo "Unrecognized cluster CIDR format: [${NEW_CIDR}] - can't parse and configure Calico automatically"
 	exit 1

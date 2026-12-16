@@ -1,0 +1,36 @@
+#!/bin/bash
+SCRIPT="$(readlink -f "${BASH_ARGV0:-${0}}")"
+BASEDIR="$(dirname "${SCRIPT}")"
+SCRIPT="$(basename "${SCRIPT}")"
+
+set -e -o pipefail
+
+echo_run()
+{
+	local ARGS=("${@}")
+	echo "${ARGS[@]@Q}"
+	"${@}"
+}
+
+[ ${#} -ge 1 ] && HAP_VALUES="${1}"
+
+REPO_NAME="jetstack"
+REPO_URL="https://charts.jetstack.io"
+[ -v APP_NS ] || APP_NS="cert-manager"
+
+helm repo add --force-update "${REPO_NAME}" "${REPO_URL}"
+
+echo_run helm upgrade --install \
+	--kube-context "local" \
+	"cert-manager" \
+	jetstack/cert-manager \
+	--create-namespace --namespace "${APP_NS}" \
+	-f "${BASEDIR}/values/cert-manager.yaml" --wait
+
+echo_run helm upgrade --install \
+	--kube-context "local" \
+	"trust-manager" \
+	jetstack/trust-manager \
+	--namespace "${APP_NS}" --wait
+
+echo_run kubectl --namespace "${APP_NS}" apply -f "${BASEDIR}/resources/cert-manager.yaml"

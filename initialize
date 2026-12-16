@@ -1,13 +1,15 @@
 #!/bin/bash
-SCRIPT="$(readlink -f "${0}")"
-BASEDIR="$(dirname "${SCRIPT}")"
-SOURCE="${BASH_SOURCE:-${0}}"
+SCRIPT="$(readlink -f "${BASH_SOURCE:-${0}}")"
 
 set -euo pipefail
 
+export BASE_DIR="$(dirname "${SCRIPT}")"
+export SCRIPT_DIR="${BASE_DIR}/.scripts"
+export CONF_DIR="${BASE_DIR}/conf"
+
 timestamp()
 {
-	date -Ins -u
+	/usr/bin/date -Ins -u
 }
 
 say()
@@ -15,188 +17,443 @@ say()
 	echo -e "$(timestamp): ${@}"
 }
 
+ok()
+{
+	say "✅ ${@}"
+}
+
+doing()
+{
+	say "👉 ${@}"
+}
+
+err()
+{
+	say "❌ ${@}"
+}
+
 fail()
 {
-	say "❌ ${@}" 1>&2
+	err "${@}" 1>&2
 	exit ${EXIT_CODE:-1}
 }
 
-DEF_BOOT_TIMEOUT=300
-MIN_BOOT_TIMEOUT=15
-
-SCRIPTS="${BASEDIR}/.scripts"
-[ -v K8S_CONF ] || K8S_CONF="${BASEDIR}/conf"
-
-[ -v K8S_ENGINE ] || fail "No K8s engine value is set"
-[ -v K8S_ENGINE ] || fail "No K8S_ENGINE value is set"
-
-get_pod_ready_status() {
-	local PODS=""
-	local COUNT="0"
-	while true ; do
-		PODS="$(kubectl get pods -A --field-selector=status.phase!=Succeeded -o json 2>/dev/null)" || true
-		[ -n "${PODS}" ] || PODS="{ }"
-
-		# Count the number of pods ... if it's 0, we need to wait and
-		# count again
-		COUNT="$(jq -r '(.items)? | length' <<< "${PODS}")" || true
-		if [ ${COUNT} -eq 0 ] ; then
-			sleep 1 || return 1
-			continue
-		fi
-
-		# Get the list of pods and their ready status ... if the list
-		# is empty, we need to wait and try again ...
-		PODS="$(echo -n "${PODS}" | jq -r '.items[] | "\(.metadata.namespace) \(.metadata.name) \(.status.conditions[] | select(.type == "Ready") .status)"' 2>/dev/null)" || true
-		if [ -z "${PODS}" ] ; then
-			sleep 1 || return 1
-			continue
-		fi
-
-		echo "${PODS}"
-		return 0
-	done
-}
-
-get_unready_pods() {
-	get_pod_ready_status | \
-		grep -v ' True$' | \
-		awk '{ printf("%s %s\n", $1, $2) }'
+list_kernels()
+{
+	dpkg -l | egrep "linux-image-[56]" | awk '{ print $2 }' | sort -u
 }
 
 #
-# Initialize a single-node Kubernetes cluster
+# Select the Kubernetes engine: k3d (K3s in Docker) or k8s (kubeadm). This is
+# exported so the privileged run and the scripts below all see the same value
 #
+DEFAULT_K8S_ENGINE="k3d"
+[ -v K8S_ENGINE ] || K8S_ENGINE=""
+[ -n "${K8S_ENGINE}" ] || K8S_ENGINE="${DEFAULT_K8S_ENGINE}"
+export K8S_ENGINE="${K8S_ENGINE,,}"
+case "${K8S_ENGINE}" in
+	k3d | k8s ) ;;
+	* ) fail "Unknown K8s engine [${K8S_ENGINE}]" ;;
+esac
 
-# [ -v CLUSTER_CIDR ] || export CLUSTER_CIDR="192.168.0.0/16"
+if [ "$(/usr/bin/id -u)" != "0" ] ; then
 
-# For status tracking
-RC=0
+	# Make sure these are visible "below"
+	[ -v CLUSTER_CIDR ] && export CLUSTER_CIDR
+	[ -v SERVICE_CIDR ] && export SERVICE_CIDR
+
+	#
+	# Take stock of the kernel versions installed
+	#
+	OLD_KERNELS="$(list_kernels)" || true
+
+	#
+	# Do the rooty-things
+	#
+	doing "Not running as root, must escalate privileges!"
+	sudo -EH "${0}" "${@}" || fail "Root installation tasks failed (rc=${?})!"
+	ok "Root portions completed!"
+
+	#
+	# Take stock of the new kernel versions installed
+	#
+	NEW_KERNELS="$(list_kernels)" || true
+
+	#
+	# Now do the things that my user needs
+	#
+
+	#
+	# Set up the K8s configuration
+	#
+	"${SCRIPT_DIR}/init-kubeconfig"
+
+	#
+	# Initialize the user-based stuff (i.e. helm repos+charts, support charts, etc)
+	#
+	"${SCRIPT_DIR}/init-user"
+
+	#
+	# Configure AWS CLI for the calling user
+	#
+	"${SCRIPT_DIR}/init-aws-config"
+
+	#
+	# Configure Act for the calling user
+	#
+	"${SCRIPT_DIR}/init-act-config"
+
+	#
+	# Create the root CA for ArkCase
+	#
+	"${BASE_DIR}/create-arkcase-ca"
+
+	#
+	# Wait for the pods to finish booting
+	#
+	"${SCRIPT_DIR}/wait-for-pods"
+
+	echo ""
+	echo ""
+	echo ""
+	ok "Installation completed. You should now be able to operate Docker and Kubernetes locally"
+	echo ""
+
+	if docker ps -a &>/dev/null ; then
+		ok "Docker control is enabled"
+	else
+		err "Your group memberships haven't been updated, you must log out and back in to enable control of Docker"
+	fi
+	echo ""
+
+	if kubectl --context "local" get pods -A &>/dev/null ; then
+		ok "Kubernetes control is enabled"
+	else
+		err "Your Kubernetes configuration seems to be incorrect, please fix it before continuing. Feel free to ask for help if you feel it's necessary."
+	fi
+	echo ""
+
+	if [ "${OLD_KERNELS}" != "${NEW_KERNELS}" ] ; then
+		doing "New kernels were installed, it's strongly recommended that you reboot to ensure the latest software is running."
+		echo ""
+	fi
+
+	exit 0
+fi
+
+################################################################################
+#
+# EVERYTHING BELOW THIS POINT IS DONE WITH ELEVATED PRIVILEGES, SO BE CAREFUL!
+#
+################################################################################
+
+is_installed()
+{
+	local PKG="${1}"
+	apt -qq list "${PKG}" --installed 2>/dev/null | fgrep -q  "[installed]" && return 0
+	return 1
+}
+
+TRUSTED_GPG_DIR="/etc/apt/trusted.gpg.d"
+APT_SOURCES_DIR="/etc/apt/sources.list.d"
+
+[ -v SUDO_USER ] && ok "Privileges escalated! Proceeding with the installation"
 
 #
-# First, clean house
+# Full updates
 #
-say "Clearing out existing configurations"
-OUT="$("${BASEDIR}/clear-node" 2>&1)" || RC=${?}
-[ ${RC} -eq 0 ] || fail "Failed clearing out the prior node configuration:\n${OUT}"
-
-#
-# Initialize Kubernetes
-#
-say "Initializing the K8s node"
-"${SCRIPTS}/init-node" || fail "Failed during node initialization (rc=${?})"
-
-[ -v BOOT_TIMEOUT ] || BOOT_TIMEOUT=${DEF_BOOT_TIMEOUT}
-[[ "${BOOT_TIMEOUT}" =~ ^[1-9][0-9]*$ ]] || BOOT_TIMEOUT=${DEF_BOOT_TIMEOUT}
-[ ${BOOT_TIMEOUT} -ge ${MIN_BOOT_TIMEOUT} ] || BOOT_TIMEOUT=${MIN_BOOT_TIMEOUT}
+doing "Performing a full package update..."
+apt-get update && apt-get -f -y dist-upgrade && apt-get clean
 
 #
-# Wait for all pods to be ready, except the coredns pods
+# Extra packages
 #
-say "Will wait up to ${BOOT_TIMEOUT} seconds for the initial boot sequence to complete"
-START="$(date +%s)"
-while true ; do
-	UNREADY="$(grep -v '^kube-system coredns-' < <(get_unready_pods) | wc -l)" || true
-	[ -n "${UNREADY}" ] || fail "Failed while waiting for the initial boot sequence to complete, please install Calico et al 'manually'"
-	[[ "${UNREADY}" =~ ^[0-9]+$ ]] || fail "Failed to count the unready pods properly, please install Calico et al 'manually'"
-
-	# If there are no unready pods, we just break...
-	[ ${UNREADY} -eq 0 ] && break
-
-	NOW=$(date +%s)
-	[ $(( NOW - START )) -lt ${BOOT_TIMEOUT} ] || fail "Timed out waiting for the initial boot sequence to complete, please install Calico et al 'manually'"
-
-	sleep 1 || fail "Waiting cycle canceled, please install Calico et al 'manually'"
-	echo -n "."
+EXTRA_PACKAGES=(
+	apt-transport-https
+	ca-certificates
+	curl
+	git
+	gnupg
+	gettext-base
+	jq
+	libnss3-tools
+	moreutils
+	net-tools
+	procps
+	screen
+	telnet
+	wget
+)
+MISSING_PACKAGES=()
+for P in "${EXTRA_PACKAGES[@]}" ; do
+	is_installed "${P}" || MISSING_PACKAGES+=("${P}")
 done
-echo ""
+if [ ${#MISSING_PACKAGES[@]} -eq 0 ] ; then
+	ok "All required packages are installed"
+else
+	doing "Installing extra packages: [${MISSING_PACKAGES[@]}]..."
+	apt-get install -y "${MISSING_PACKAGES[@]}"
+fi
 
-# Identify the type of cluster - K3d or K8s
+#
+# Install and configure Docker
+#
+if ! docker ps -a &>/dev/null ; then
+	if ! is_installed docker ; then
+		[ -v DOCKER_DISTRO ] || DOCKER_DISTRO=""
+		[ -n "${DOCKER_DISTRO}" ] || DOCKER_DISTRO="jammy"
+		doing "Installing Docker..."
+		rm -f "${TRUSTED_GPG_DIR}/docker.gpg" &>/dev/null || true
+		curl -fsSL "https://download.docker.com/linux/ubuntu/gpg" | gpg --dearmor -o "${TRUSTED_GPG_DIR}/docker.gpg"
+		chmod a+r "${TRUSTED_GPG_DIR}/docker.gpg"
+		echo "deb [arch=amd64] https://download.docker.com/linux/ubuntu ${DOCKER_DISTRO} stable" > "${APT_SOURCES_DIR}/docker.list"
+		apt-get update
 
+		mkdir -p /etc/docker
+		cat <<-EOF > /etc/docker/daemon.json
+		{
+			"ipv6": false,
+			"exec-opts": [
+				"native.cgroupdriver=systemd"
+			],
+			"cgroup-parent": "docker.slice",
+			"log-driver": "json-file",
+			"log-opts": {
+				"max-size": "100m"
+			},
+			"features": {
+				"containerd-snapshotter": true
+			},
+			"default-ulimits": {
+				"memlock": {
+					"Name": "memlock",
+					"Hard": -1,
+					"Soft": -1
+				}
+			}
+		}
+		EOF
+		apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+		[ -v SUDO_USER ] && usermod -a -G docker "${SUDO_USER}"
+	fi
+	ok "Docker is installed"
+fi
+
+doing "Ensuring the Docker services are enabled..."
+SVC=(docker.service docker.socket containerd.service)
+systemctl enable --now "${SVC[@]}" || fail "Failed to enable the docker services: ${SVC[@]}"
+OK="true"
+for S in "${SVC[@]}" ; do
+	systemctl is-active --quiet "${S}" && continue
+	OK="false"
+	warn "The Docker service ${S} was not enabled!"
+done
+"${OK}" || fail "At least one of the Docker services was not properly enabled!"
+docker run hello-world || fail "Failed to run a 'hello, world!' test on Docker"
+ok "Docker is installed and running"
+
+if ! systemctl is-active --quiet cri-docker.service  ; then
+	if ! is_installed cri-dockerd ; then
+		[ -v CRI_VER ] || CRI_VER=""
+		[ -n "${CRI_VER}" ] || CRI_VER="0.4.0"
+		[ -v CRI_DISTRO ] || CRI_DISTRO=""
+		[ -n "${CRI_DISTRO}" ] || CRI_DISTRO="jammy"
+		doing "Installing CRI-Docker v${CRI_VER} (${CRI_DISTRO})..."
+		wget "https://github.com/Mirantis/cri-dockerd/releases/download/v${CRI_VER}/cri-dockerd_${CRI_VER}.3-0.ubuntu-${CRI_DISTRO}_amd64.deb"
+		apt-get install -y "./cri-dockerd_${CRI_VER}.3-0.ubuntu-${CRI_DISTRO}_amd64.deb"
+		rm -rf "./cri-dockerd_${CRI_VER}.3-0.ubuntu-${CRI_DISTRO}_amd64.deb" || true
+	fi
+	ok "CRI-Docker is installed"
+fi
+doing "Ensuring the CRI-Docker services are enabled..."
+SVC=(cri-docker.service cri-docker.socket)
+systemctl enable --now "${SVC[@]}" || fail "Failed to enable the CRI-Docker services: ${SVC[@]}"
+OK="true"
+for S in "${SVC[@]}" ; do
+	systemctl is-active --quiet "${S}" && continue
+	OK="false"
+	warn "The CRI-Docker service ${S} was not enabled!"
+done
+"${OK}" || fail "At least one of the CRI-Docker services was not properly enabled!"
+ok "CRI-Docker is installed and running"
+
+#
+# Install Helm
+#
+if ! helm version &>/dev/null ; then
+	[ -v HELM_VER ] || HELM_VER=""
+	[ -n "${HELM_VER}" ] || HELM_VER="3.18.5"
+	doing "Installing Helm v${HELM_VER}..."
+	curl -fsSL https://get.helm.sh/helm-v${HELM_VER}-linux-amd64.tar.gz | tar -C /usr/local/bin --strip-components=1 -xzvf - linux-amd64/helm
+	helm version &>/dev/null
+fi
+ok "Helm is installed"
+
+#
+# Install some important, common-use scripts
+#
+doing "Installing/updating the base functions script..."
+"${SCRIPT_DIR}/install-base-scripts"
+
+doing "Copying the local tooling scripts..."
+( cd "${BASE_DIR}/tools" && tar -czf - . ) | tar -C /usr/local/bin -xzvf -
+ok "Scripts ready!"
+
+#
+# Install GitHub CLI
+#
+doing "Installing/Updating GH..."
+"${SCRIPT_DIR}/install-gh"
+
+#
+# Install kubectl-view-secret
+#
+doing "Installing/Updating kubectl-view-secret..."
+"${SCRIPT_DIR}/install-view-secret"
+
+#
+# Install act (for container development using GitHub actions)
+#
+doing "Installing/Updating Act..."
+"${SCRIPT_DIR}/install-act" /usr/local/bin
+
+#
+# Install/Upgrade Kubernetes
+#
 
 case "${K8S_ENGINE}" in
-	k8s )	#
-		# Add Calico
-		#
-		say "Installing Calico"
-		OUT="$("${SCRIPTS}/init-calico" 2>&1)" || RC=${?}
-		[ ${RC} -eq 0 ] || fail "Failed to install Calico: \n${OUT}"
-
-		#
-		# Add K8s metrics
-		#
-		say "Deploying the K8s metrics"
-		OUT="$("${SCRIPTS}/init-metrics" 2>&1)" || RC=${?}
-		[ ${RC} -eq 0 ] || fail "Failed to install the K8s metrics: \n${OUT}"
+	# K3d brings its own Kubernetes, so only kubectl comes from here (and
+	# its version stands in for kubeadm's below)
+	k3d )	K8S_PACKAGES=(kubectl)
+		K8S_VERSION_CMD=(kubectl version --client -o json)
 		;;
-	k3d )	#
-		;;
-
-	* )	fail "Unknown k8s engine [${K8S_ENGINE}]"
+	k8s )	K8S_PACKAGES=(kubelet kubeadm kubectl)
+		K8S_VERSION_CMD=(kubeadm version -o json)
 		;;
 esac
 
-#
-# Add HAProxy
-#
-say "Installing HAProxy Ingress"
-OUT="$("${SCRIPTS}/init-hap" "${K8S_CONF}/haproxy-ingress-values.yaml" 2>&1)" || RC=${?}
-[ ${RC} -eq 0 ] || fail "Failed to install HAProxy Ingress: \n${OUT}"
+if KUBEADM_VER="$("${K8S_VERSION_CMD[@]}")" ; then
+	KUBEADM_VER="$(jq -r '.clientVersion.major + "." + .clientVersion.minor' <<< "${KUBEADM_VER}")"
+else
+	KUBEADM_VER="0.0"
+fi
+
+[ -v K8S_VER ] || K8S_VER=""
+[ -n "${K8S_VER}" ] || K8S_VER="1.35"
+
+# Compare by version number correctly
+LATEST_VER="$(echo -e "${KUBEADM_VER}\n${K8S_VER}\n" | sed -e '/^\s*$/d' | sort -V | tail -1)"
+if [ "${KUBEADM_VER}" != "${LATEST_VER}" ] ; then
+	[ -n "${KUBEADM_VER}" ] && say "Existing Kubernetes version ${KUBEADM_VER}, but want ${K8S_VER}"
+	doing "Installing/Upgrading Kubernetes v${K8S_VER}..."
+	rm -f "${TRUSTED_GPG_DIR}/kubernetes.gpg" &>/dev/null || true
+	curl -fsSL "https://pkgs.k8s.io/core:/stable:/v${K8S_VER}/deb/Release.key" | gpg --dearmor -o "${TRUSTED_GPG_DIR}/kubernetes.gpg"
+	echo "deb https://pkgs.k8s.io/core:/stable:/v${K8S_VER}/deb/ /" > "${APT_SOURCES_DIR}/kubernetes.list"
+	apt-get update
+	apt-get install -y "${K8S_PACKAGES[@]}"
+fi
+ok "Kubernetes v${K8S_VER} is installed"
+
+if [ "${K8S_ENGINE}" == "k3d" ] && ! k3d version &>/dev/null ; then
+	[ -v K3D_URL ] || K3D_URL=""
+	[ -n "${K3D_URL}" ] || K3D_URL="https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh"
+
+	[ -v K3D_TAG ] || K3D_TAG=""
+	[ -n "${K3D_TAG}" ] && export TAG="${K3D_TAG}"
+	doing "Installing K3d (${TAG:-latest}) from [${K3D_URL}]..."
+	curl -fsSL "${K3D_URL}" | bash
+	unset TAG
+	ok "K3d is installed"
+fi
+
+# Calico and kubeadm upgrades only apply to kubeadm clusters
+K8S_UPGRADE_VER=""
+if [ "${K8S_ENGINE}" == "k8s" ] && kubectl --context "local" get nodes &>/dev/null ; then
+	# Wait for this to take effect, though...
+	if kubectl --context "local" --namespace "calico-system" get pods &>/dev/null ; then
+		doing "Rebooting Calico (just in case)..."
+		kubectl --context "local" --namespace "calico-system" delete pod --selector k8s-app=calico-node &>/dev/null || true
+		kubectl --context "local" --namespace "calico-system" delete pod --selector k8s-app=calico-typha &>/dev/null || true
+		doing "Waiting for Calico to reboot..."
+		kubectl --context "local" --namespace "calico-system" wait --timeout=90s --for condition=Ready pod --selector k8s-app=calico-typha &>/dev/null || err "Calico typha reboot timed out"
+		kubectl --context "local" --namespace "calico-system" wait --timeout=90s --for condition=Ready pod --selector k8s-app=calico-node &>/dev/null || err "Calico node reboot timed out"
+	fi
+
+	doing "Fetching any potential upgrade information..."
+	if K8S_UPGRADE_PLAN="$(kubeadm upgrade plan -o json 2>/dev/null)" ; then
+		K8S_UPGRADE_VER="$(jq -r '.availableUpgrades[].components[] | select(.name == "kube-apiserver") | select(.currentVersion != .newVersion) | .newVersion' <<< "${K8S_UPGRADE_PLAN}")"
+	else
+		err "Could not compute an upgrade plan ... maybe it's not needed?"
+	fi
+fi
 
 #
-# Add K8s dashboard
+# Initialize the K8s node
 #
-say "Deploying the K8s dashboard"
-OUT="$(kubectl apply -f "${K8S_CONF}/k8s-dashboard.yaml" 2>&1)" || RC=${?}
-[ ${RC} -eq 0 ] || fail "Failed to install the K8s dashboard: \n${OUT}"
-
-#
-# Create the AWS pull secret on the main namespace, as a template
-#
-say "Creating the aws-arkcase-pull template secret"
-OUT="$(kubectl apply -f "${K8S_CONF}/aws-arkcase-pull.yaml" 2>&1)" || RC=${?}
-[ ${RC} -eq 0 ] || fail "Failed to install the aws-arkcase-pull template secret: \n${OUT}"
-
-#
-# Add the ArkCase helm repository
-#
-say "Adding the ArkCase Helm Repo"
-OUT="$(helm repo add arkcase https://arkcase.github.io/ark_helm_charts/ 2>&1)" || RC=${?}
-[ ${RC} -eq 0 ] || fail "Failed to install the ArkCase Helm Repository: \n${OUT}"
-
-#
-# Add the default storage class
-#
-say "Installing the HostPath provisioner"
-OUT="$(helm install --create-namespace --namespace hostpath-provisioner hostpath-provisioner arkcase/hostpath-provisioner)" || RC=${?}
-[ ${RC} -eq 0 ] || fail "Failed to install the HostPath provisioner: \n${OUT}"
-
-say "Installation complete! Waiting for the pods to finish booting (up to ${BOOT_TIMEOUT} secs)..."
-kubectl get pods -A
-
-START="$(date +%s)"
-while true ; do
-	UNREADY="$(wc -l < <(get_unready_pods))" || true
-	[ -n ${UNREADY} ] || { say "Failed while waiting for the pods to become ready." ; break ; }
-	[[ "${UNREADY}" =~ ^[0-9]+$ ]] || { say "Failed to count the unready pods properly." ; break ; }
-
-	# If there are no unready pods, we just break...
-	[ ${UNREADY} -eq 0 ] && break
-
-	NOW=$(date +%s)
-	[ $(( NOW - START )) -lt ${BOOT_TIMEOUT} ] || { say "Timed out waiting for the pods to become ready." ; break ; }
-
-	sleep 1 || { say "Waiting cycle canceled." ; break ; }
-
-	echo -n "."
-done
-echo ""
+if ! kubectl --context "local" get pods -A &>/dev/null ; then
+	(
+		doing "Initializing the Kubernetes cluster node..."
+		set -euo pipefail
+		cd "${BASE_DIR}"
+		[ -v CLUSTER_CIDR ] && echo "	👉 CLUSTER_CIDR=[${CLUSTER_CIDR}]"
+		[ -v SERVICE_CIDR ] && echo "	👉 SERVICE_CIDR=[${SERVICE_CIDR}]"
+		"${SCRIPT_DIR}/init-cluster"
+	)
+	ok "The Kubernetes node is initialized"
+elif [ -n "${K8S_UPGRADE_VER}" ] ; then
+	doing "Uprading the Kubernetes cluster node to ${K8S_UPGRADE_VER}..."
+	kubeadm upgrade apply --yes "${K8S_UPGRADE_VER}"
+	doing "Restarting the kubelet..."
+	systemctl restart kubelet
+	ok "The Kubernetes node is upgraded to ${K8S_UPGRADE_VER}"
+fi
 
 #
-# Configure local DNS integration
+# Enable certificate trusts (only kubeadm's CA is on the host)
 #
-say "Configuring the local DNS integration"
-"${SCRIPTS}/init-local-dns" 2>&1 || fail "Failed to configure the local DNS integration"
+if [ "${K8S_ENGINE}" == "k8s" ] ; then
+	(
+		doing "Enabling trust on the Kubernetes CA certificate"
+		"${SCRIPT_DIR}/init-ca-trust"
+	)
+fi
 
-say ""
-exec kubectl get pods -A
+#
+# Configure the local DNS stuff
+#
+(
+	doing "Initializing the local DNS resolver to connect to the cluster..."
+	set -euo pipefail
+	"${SCRIPT_DIR}/init-local-dns"
+)
+
+#
+# Configure the local Firewalld stuff
+#
+(
+	doing "Configuring the Docker/Kubernetes-related stuff for the firewalld..."
+	set -euo pipefail
+	"${SCRIPT_DIR}/init-firewalld"
+)
+
+#
+# Install AWS CLI
+#
+if ! aws --version &>/dev/null ; then
+	(
+		doing "Installing AWS CLI..."
+		set -euo pipefail
+		cd
+		curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+		unzip awscliv2.zip
+		./aws/install "${UPGRADE_FLAGS[@]}"
+		rm -rf aws awscliv2.zip
+		aws --version
+	)
+fi
+ok "AWS CLI is installed"
+
+#
+# Configure AWS CLI for root
+#
+"${SCRIPT_DIR}/init-aws-config"

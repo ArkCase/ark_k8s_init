@@ -5,7 +5,8 @@ SCRIPT="$(basename "${SCRIPT}")"
 
 set -e -o pipefail
 
-echo_run() {
+echo_run()
+{
 	local ARGS=("${@}")
 	echo "${ARGS[@]@Q}"
 	"${@}"
@@ -52,4 +53,4 @@ spec:
   asNumber: 65000
 EOF
 	done
-) | tee >(echo_run kubectl apply -f -)
+) | tee >(echo_run kubectl --context "local" apply -f -)

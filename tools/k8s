@@ -9,31 +9,55 @@ CMD_PREFIX="__cmd_"
 
 set -euo pipefail
 
-say() {
+say()
+{
 	echo -e "${@}"
 }
 
-__cmd_start() {
+__cmd_start()
+{
 	say "Starting K8s services and pods..."
-	( set -x ; sudo systemctl start {,cri-}docker.s{ervice,ocket} kubelet.service )
+	( set -x ; sudo systemctl start containerd.service {,cri-}docker.s{ervice,ocket} kubelet.service )
 }
 
-__cmd_stop() {
+__cmd_stop()
+{
 	say "Stopping K8s services and pods..."
-	( set -x ; sudo systemctl stop kubelet.service {cri-,}docker.s{ocket,ervice} )
+	( set -x ; sudo systemctl stop kubelet.service {cri-,}docker.s{ocket,ervice} containerd.service )
 }
 
-__cmd_unjam() {
+__cmd_cleanup()
+{
+	say "Cleaning up all vestigial data from K8s..."
+	(
+		set -x
+		say "Before..."
+		docker system df
+		for n in system volume buildx ; do
+			docker "${n}" prune -a --force
+		done
+		say "After..."
+		docker system df
+	)
+	return 0
+}
+
+__cmd_unjam()
+{
 	say "Restarting the Calico Node pods..."
-	kubectl delete pod -n calico-system -l k8s-app=calico-node
+	kubectl --context "local" delete pod -n calico-system -l k8s-app=calico-node
+	say "Restarting the Calico Typha pods..."
+	kubectl --context "local" delete pod -n calico-system -l k8s-app=calico-typha
 }
 
-__cmd_restart() {
+__cmd_restart()
+{
 	__cmd_stop
 	__cmd_start
 }
 
-__cmd_help() {
+__cmd_help()
+{
 	local FUNCTIONS=()
 	readarray -t FUNCTIONS < <(compgen -A function | grep "^${CMD_PREFIX}" | sort | sed -e "s;^${CMD_PREFIX};;g")
 	say "usage: ${CALLED} ($(IFS="|" ; echo "${FUNCTIONS[*]}"))" 1>&2
