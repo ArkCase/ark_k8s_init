@@ -163,54 +163,92 @@ echo_run systemctl start kubelet || fail "Failed to start kubelet"
 
 KUBEADM_CONFIG=""
 read -r -d '' VAR <<-EOF || true
-	---
-	apiVersion: kubeadm.k8s.io/v1beta3
-	kind: InitConfiguration
-	nodeRegistration:
-	  criSocket: "${CRI}"
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+nodeRegistration:
+  criSocket: "${CRI}"
+  taints: []
 EOF
 KUBEADM_CONFIG+="${VAR}"
 KUBEADM_CONFIG+=$'\n'
 
 if [ "${CONTROL_PLANE_ENDPOINT}" == "${LOCAL_ONLY_ENDPOINT}" ] ; then
-	read -r -d '' VAR <<-EOF || true
-		localAPIEndpoint:
-		  advertiseAddress: "${LOCAL_ONLY_ADDX}"
+	# Pin the kubelet to the virtual interface: its serving certificate
+	# covers the node's addresses, so a node IP that follows the active
+	# network (wired, wireless, VPN, ...) spawns a new CSR on every switch
+	# (IFS is cleared to keep the leading indentation, as this continues
+	# the nodeRegistration section)
+	IFS="" read -r -d '' VAR <<-EOF || true
+	  kubeletExtraArgs:
+	    - name: node-ip
+	      value: "${LOCAL_ONLY_ADDX}"
+	localAPIEndpoint:
+	  advertiseAddress: "${LOCAL_ONLY_ADDX}"
 	EOF
 	KUBEADM_CONFIG+="${VAR}"
 	KUBEADM_CONFIG+=$'\n'
 fi
 
 read -r -d '' VAR <<-EOF || true
-	---
-	apiVersion: kubeadm.k8s.io/v1beta3
-	kind: ClusterConfiguration
-	${KUBERNETES_VERSION:+kubernetesVersion: ${KUBERNETES_VERSION}}
-	controlPlaneEndpoint: ${CONTROL_PLANE_ENDPOINT}
-	networking:
-	  serviceSubnet: ${SERVICE_CIDR}
-	  podSubnet: ${CLUSTER_CIDR}
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+${KUBERNETES_VERSION:+kubernetesVersion: ${KUBERNETES_VERSION}}
+certificateValidityPeriod: 87600h
+controlPlaneEndpoint: ${CONTROL_PLANE_ENDPOINT}
+controllerManager:
+  extraArgs:
+    - name: cluster-signing-duration
+      value: "87600h"   # 10 years
+networking:
+  serviceSubnet: ${SERVICE_CIDR}
+  podSubnet: ${CLUSTER_CIDR}
 EOF
 KUBEADM_CONFIG+="${VAR}"
 KUBEADM_CONFIG+=$'\n'
 
 if [ "${CONTROL_PLANE_ENDPOINT}" == "${LOCAL_ONLY_ENDPOINT}" ] ; then
 	read -r -d '' VAR <<-EOF || true
-		apiServer:
-		  certSANs: &cert-sans [ "127.0.0.1", "localhost", "localhost.localdomain", "${LOCAL_ONLY_ENDPOINT}", "${LAN_HOSTNAME,,}", "${LAN_FQDN,,}" ]
-		etcd:
-		  local:
-		    serverCertSANs: *cert-sans
-		    peerCertSANs: *cert-sans
-		    extraArgs:
-		      listen-client-urls: https://${LOCAL_ONLY_ADDX}:2379
-		      advertise-client-urls: https://${LOCAL_ONLY_ADDX}:2379
-		      listen-peer-urls: https://${LOCAL_ONLY_ADDX}:2380
-		      initial-advertise-peer-urls: https://${LOCAL_ONLY_ADDX}:2380
+	apiServer:
+	  certSANs: &cert-sans [ "127.0.0.1", "localhost", "localhost.localdomain", "${LOCAL_ONLY_ENDPOINT}", "${LAN_HOSTNAME,,}", "${LAN_FQDN,,}" ]
+	etcd:
+	  local:
+	    serverCertSANs: *cert-sans
+	    peerCertSANs: *cert-sans
+	    extraArgs:
+	      - name: listen-client-urls
+	        value: https://${LOCAL_ONLY_ADDX}:2379
+	      - name: advertise-client-urls
+	        value: https://${LOCAL_ONLY_ADDX}:2379
+	      - name: listen-peer-urls
+	        value: https://${LOCAL_ONLY_ADDX}:2380
+	      - name: initial-advertise-peer-urls
+	        value: https://${LOCAL_ONLY_ADDX}:2380
 	EOF
 	KUBEADM_CONFIG+="${VAR}"
 	KUBEADM_CONFIG+=$'\n'
 fi
+
+read -r -d '' VAR <<-EOF || true
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+evictionHard:
+  memory.available: "100Mi"
+  nodefs.available: "5%"
+  nodefs.inodesFree: "2%"
+  imagefs.available: "5%"
+  imagefs.inodesFree: "2%"
+failSwapOn: false
+imageGCHighThresholdPercent: 95
+imageGCLowThresholdPercent: 90
+memorySwap:
+  swapBehavior: NoSwap
+serverTLSBootstrap: true
+EOF
+KUBEADM_CONFIG+="${VAR}"
+KUBEADM_CONFIG+=$'\n'
 
 KUBEADM_CONFIG_FILE="$(mktemp --suffix=.yaml)"
 echo "${KUBEADM_CONFIG}" > "${KUBEADM_CONFIG_FILE}"
@@ -261,6 +299,52 @@ say "\t✅ Container runtime ready and required images present"
 echo_run kubeadm init \
 	--config "${KUBEADM_CONFIG_FILE}" \
 	--upload-certs || fail "Kubeadm failed using this configuration:\n$(<"${KUBEADM_CONFIG_FILE}")"
+
+approve_node_serving_csr()
+{
+	# The "local" context doesn't exist yet (init-kubeconfig runs later)
+	local ADMIN_CONF="/etc/kubernetes/admin.conf"
+	local CLUSTER_CA="/etc/kubernetes/pki/ca.crt"
+	local SERVING_CERT="/var/lib/kubelet/pki/kubelet-server-current.pem"
+	local TIMEOUT="900"
+	local DEADLINE="$(( $(date +%s) + TIMEOUT ))"
+	local NODE_NAME=""
+	local TEMPLATE=""
+	local PENDING=""
+	local CSR=""
+
+	# Failures below may just mean the cluster is still booting up, so
+	# keep trying until the deadline
+	while [ "$(date +%s)" -lt "${DEADLINE}" ] ; do
+		# Done once the kubelet holds a serving certificate from this
+		# cluster's CA (it may abandon a CSR and file a new one, so the
+		# number of CSRs approved says nothing)
+		openssl verify -CAfile "${CLUSTER_CA}" "${SERVING_CERT}" &>/dev/null && return 0
+
+		# kubeadm names the node itself (not necessarily "hostname -s"),
+		# and it's the only node in the freshly-initialized cluster
+		if [ -z "${NODE_NAME}" ] ; then
+			NODE_NAME="$(kubectl --kubeconfig "${ADMIN_CONF}" get nodes -o jsonpath='{.items[0].metadata.name}')" || NODE_NAME=""
+		fi
+
+		if [ -n "${NODE_NAME}" ] ; then
+			TEMPLATE='{{range .items}}{{if and (not .status.conditions) (eq .spec.username "system:node:'"${NODE_NAME}"'")}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}'
+			PENDING="$(kubectl --kubeconfig "${ADMIN_CONF}" get csr \
+				--field-selector=spec.signerName=kubernetes.io/kubelet-serving \
+				-o go-template="${TEMPLATE}")" || PENDING=""
+			for CSR in ${PENDING} ; do
+				kubectl --kubeconfig "${ADMIN_CONF}" certificate approve "${CSR}" || true
+			done
+		fi
+		sleep 1
+	done
+
+	echo "The kubelet has no serving certificate from the cluster CA after ${TIMEOUT}s" >&2
+	return 1
+}
+
+# Without an approved serving certificate, pod logs/exec/port-forward fail
+approve_node_serving_csr || fail "Failed to approve the kubelet's serving certificate"
 
 # Set up the kubeconfig stuff
 "${BASEDIR}/init-kubeconfig"
