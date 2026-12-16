@@ -147,7 +147,15 @@ KUBEADM_CONFIG+="${VAR}"
 KUBEADM_CONFIG+=$'\n'
 
 if [ "${CONTROL_PLANE_ENDPOINT}" == "${LOCAL_ONLY_ENDPOINT}" ] ; then
-	read -r -d '' VAR <<-EOF || true
+	# Pin the kubelet to the virtual interface: its serving certificate
+	# covers the node's addresses, so a node IP that follows the active
+	# network (wired, wireless, VPN, ...) spawns a new CSR on every switch
+	# (IFS is cleared to keep the leading indentation, as this continues
+	# the nodeRegistration section)
+	IFS="" read -r -d '' VAR <<-EOF || true
+	  kubeletExtraArgs:
+	    - name: node-ip
+	      value: "${LOCAL_ONLY_ADDX}"
 	localAPIEndpoint:
 	  advertiseAddress: "${LOCAL_ONLY_ADDX}"
 	EOF
@@ -248,30 +256,49 @@ echo_run kubeadm init \
 
 approve_node_serving_csr()
 {
-	local NODE_NAME="${LAN_HOSTNAME}"
+	# The "local" context doesn't exist yet (init-kubeconfig runs later)
+	local ADMIN_CONF="/etc/kubernetes/admin.conf"
+	local CLUSTER_CA="/etc/kubernetes/pki/ca.crt"
+	local SERVING_CERT="/var/lib/kubelet/pki/kubelet-server-current.pem"
 	local TIMEOUT="900"
 	local DEADLINE="$(( $(date +%s) + TIMEOUT ))"
-	local TEMPLATE='{{range .items}}{{if and (not .status.conditions) (eq .spec.username "system:node:'"${NODE_NAME}"'")}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}'
+	local NODE_NAME=""
+	local TEMPLATE=""
 	local PENDING=""
 	local CSR=""
 
+	# Failures below may just mean the cluster is still booting up, so
+	# keep trying until the deadline
 	while [ "$(date +%s)" -lt "${DEADLINE}" ] ; do
-		PENDING="$(kubectl --context "local" get csr \
-			--field-selector=spec.signerName=kubernetes.io/kubelet-serving \
-			-o go-template="${TEMPLATE}")"
-		if [ -n "${PENDING}" ] ; then
-			for CSR in ${PENDING} ; do
-				kubectl --context "local" certificate approve "${CSR}"
-			done
-			return 0
+		# Done once the kubelet holds a serving certificate from this
+		# cluster's CA (it may abandon a CSR and file a new one, so the
+		# number of CSRs approved says nothing)
+		openssl verify -CAfile "${CLUSTER_CA}" "${SERVING_CERT}" &>/dev/null && return 0
+
+		# kubeadm names the node itself (not necessarily "hostname -s"),
+		# and it's the only node in the freshly-initialized cluster
+		if [ -z "${NODE_NAME}" ] ; then
+			NODE_NAME="$(kubectl --kubeconfig "${ADMIN_CONF}" get nodes -o jsonpath='{.items[0].metadata.name}')" || NODE_NAME=""
 		fi
-		sleep 2
+
+		if [ -n "${NODE_NAME}" ] ; then
+			TEMPLATE='{{range .items}}{{if and (not .status.conditions) (eq .spec.username "system:node:'"${NODE_NAME}"'")}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}'
+			PENDING="$(kubectl --kubeconfig "${ADMIN_CONF}" get csr \
+				--field-selector=spec.signerName=kubernetes.io/kubelet-serving \
+				-o go-template="${TEMPLATE}")" || PENDING=""
+			for CSR in ${PENDING} ; do
+				kubectl --kubeconfig "${ADMIN_CONF}" certificate approve "${CSR}" || true
+			done
+		fi
+		sleep 1
 	done
 
-	echo "No pending kubelet-serving CSR from ${NODE_NAME} within ${TIMEOUT}s" >&2
+	echo "The kubelet has no serving certificate from the cluster CA after ${TIMEOUT}s" >&2
 	return 1
 }
-approve_node_serving_csr || true
+
+# Without an approved serving certificate, pod logs/exec/port-forward fail
+approve_node_serving_csr || fail "Failed to approve the kubelet's serving certificate"
 
 # Set up the kubeconfig stuff
 "${BASEDIR}/init-kubeconfig"
